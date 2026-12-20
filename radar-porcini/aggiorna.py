@@ -238,7 +238,10 @@ try:
 except ImportError:  # senza pygrib si aggiornano comunque misure, archivio e radar
     pygrib = None
 
-BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+# dal dicembre 2026 il DWD pubblica ICON-EU solo nel nuovo albero dei dati aperti e solo sulla griglia nativa a triangoli
+# (il vecchio albero icon-eu/grib, a quadretti, e' stato chiuso a fine novembre): ogni file ha un valore per triangolo
+# e qui lo si riporta sulla stessa griglia a quadretti di prima, con le coordinate dei triangoli (CLAT, CLON)
+BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 EC = "https://data.ecmwf.int/forecasts"
 # il portale ECMWF accetta al massimo 750 connessioni insieme, per tutti, e quando e' pieno rifiuta le nuove (succede
 # nelle ore in cui escono le corse): gli stessi file sono copiati su Google Cloud e AWS, che il Centro europeo indica
@@ -246,7 +249,7 @@ EC = "https://data.ecmwf.int/forecasts"
 EC_COPIE = ("https://storage.googleapis.com/ecmwf-open-data", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com")
 ec_conto = {}  # in questo giro: scaricamenti non riusciti per fonte, e file presi dalle copie
 PASSO = 0.0625
-J0, J1, I0, I1 = 203, 241, 530, 575  # griglia ICON-EU: lat 42,1875-44,5625, lon 9,625-12,4375
+J0, J1, I0, I1 = 203, 241, 530, 575  # griglia a quadretti del vecchio ICON-EU, tenuta per l app: lat 42,1875-44,5625, lon 9,625-12,4375
 LAT0, LON0, NLAT, NLON = 29.5 + J0 * PASSO, -23.5 + I0 * PASSO, J1 - J0 + 1, I1 - I0 + 1
 VARS = ("t_2m", "relhum_2m", "u_10m", "v_10m")
 GIORNI_PREV = 11  # oggi e i dieci giorni dopo
@@ -255,32 +258,72 @@ EGRIGLIA = {"lat0": 42.0, "lon0": 9.5, "passo": 0.25, "nlat": 12, "nlon": 13}  #
 
 
 def url(run, var, step):
-    return f"{BASE}/{run:%H}/{var}/icon-eu_europe_regular-lat-lon_single-level_{run:%Y%m%d%H}_{step:03d}_{var.upper()}.grib2.bz2"
+    return f"{BASE}/{var.upper()}/r/{run:%Y-%m-%dT%H}%3A00/s/PT{step:03d}H00M.grib2"
 
 
 def scegli_corsa():
     cand = set()
-    for h in ("00", "06", "12", "18"):
-        for m in re.findall(r"single-level_(\d{10})_000_TOT_PREC", curl(f"{BASE}/{h}/tot_prec/") or ""):
-            cand.add(dt.datetime.strptime(m, "%Y%m%d%H").replace(tzinfo=UTC))
-    for run in sorted(cand, reverse=True):
+    for m in re.findall(r'href="(\d{4}-\d\d-\d\dT\d\d)%3A00/"', curl(f"{BASE}/TOT_PREC/r/") or ""):
+        cand.add(dt.datetime.strptime(m, "%Y-%m-%dT%H").replace(tzinfo=UTC))
+    for run in sorted(cand, reverse=True):  # le corse delle 3, 9, 15 e 21 arrivano solo a 30 ore: non passano
         if all(curl(url(run, v, 120), head=True) for v in ("tot_prec",) + VARS):
             return run
     raise RuntimeError("nessuna corsa ICON-EU completa disponibile")
+
+
+def grib_valori(f):
+    m = pygrib.open(f)
+    v = np.asarray(m[1].values, dtype=np.float64).ravel()
+    m.close()
+    return v
+
+
+icon_pesi = {}  # per corsa: indici dei 4 triangoli piu' vicini a ogni quadretto, e pesi
+
+
+def pesi_griglia(run):
+    """Per ogni quadretto della griglia di prima (0,0625 gradi sopra la Toscana) i 4 triangoli ICON-EU piu' vicini,
+    pesati con l'inverso della distanza al quadrato (i triangoli sono larghi circa 7 km, come i quadretti)."""
+    if run not in icon_pesi:
+        cc = {}
+        for var in ("clat", "clon"):
+            f = os.path.join(TMP, f"{var}.grib2")
+            if not curl(url(run, var, 0), f):
+                raise RuntimeError("coordinate ICON-EU mancanti: " + var)
+            cc[var] = grib_valori(f)
+            os.remove(f)
+        la, lo = cc["clat"], cc["clon"]
+        if np.abs(la).max() <= np.pi / 2 + 1e-6:  # in radianti
+            la, lo = np.degrees(la), np.degrees(lo)
+        lo = (lo + 180) % 360 - 180
+        m = (la > LAT0 - 0.5) & (la < LAT0 + NLAT * PASSO + 0.5) & (lo > LON0 - 0.5) & (lo < LON0 + NLON * PASSO + 0.5)
+        sel = np.nonzero(m)[0]
+        if len(sel) < 100:
+            raise RuntimeError("coordinate ICON-EU inattese")
+        glat = LAT0 + np.arange(NLAT) * PASSO
+        glon = LON0 + np.arange(NLON) * PASSO
+        GA, GO = np.meshgrid(glat, glon, indexing="ij")
+        k = np.cos(np.radians(LAT0 + NLAT * PASSO / 2))
+        d2 = (GA.ravel()[:, None] - la[sel][None]) ** 2 + ((GO.ravel()[:, None] - lo[sel][None]) * k) ** 2
+        vic = np.argsort(d2, axis=1)[:, :4]
+        dd = np.take_along_axis(d2, vic, axis=1)
+        w = 1 / np.maximum(dd, 1e-12)
+        icon_pesi[run] = (sel[vic], w / w.sum(1, keepdims=True))
+    return icon_pesi[run]
 
 
 def campo(job):
     run, var, step = job
     if time.time() - INIZIO > 420:
         raise RuntimeError("tempo scaduto durante lo scaricamento delle previsioni")
-    f = os.path.join(TMP, f"{var}_{step:03d}.bz2")
-    u = (f"{BASE}/{run:%H}/hsurf/icon-eu_europe_regular-lat-lon_time-invariant_{run:%Y%m%d%H}_HSURF.grib2.bz2"
-         if var == "hsurf" else url(run, var, step))
+    f = os.path.join(TMP, f"{var}_{step:03d}.grib2")
+    u = url(run, var, step)
     if not curl(u, f):
         raise RuntimeError("download non riuscito: " + u)
-    m = pygrib.fromstring(bz2.decompress(open(f, "rb").read()))
+    v = grib_valori(f)
     os.remove(f)
-    return (var, step), np.asarray(m.values, dtype=np.float64)[J0:J1 + 1, I0:I1 + 1]
+    idx, w = pesi_griglia(run)
+    return (var, step), (v[idx] * w).sum(1).reshape(NLAT, NLON)
 
 
 def passi(s):  # passi ICON attorno a s ore (orari fino a 78, poi ogni 3) e peso
@@ -311,6 +354,7 @@ def icon_giorni(giorni, rif):
     p = passi(ore(min(max(rif, run), fine))); tp_passi |= {p[0], p[1]}
     tp_passi.discard(0)
     jobs = [(run, "tot_prec", s) for s in sorted(tp_passi)] + [(run, v, s) for v in VARS for s in range(0, 121, 3)] + [(run, "hsurf", 0)]
+    pesi_griglia(run)
     F = {}
     with cf.ThreadPoolExecutor(12) as ex:
         for k, v in ex.map(campo, jobs):
